@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#include <ctype.h>
 #include <zlib.h>
 #include "ketopt.h"
 
@@ -66,6 +67,25 @@ typedef struct {
 	char ref;
 	char alt;
 } snp_t;
+
+// Read the next SNP from a BED file (chr start end rsid ref alt).
+// Lines that are not a single-base SNP (indels, multi-allelic "T,G", malformed)
+// are skipped and counted in *n_skipped. Returns 1 on success, 0 at end of file.
+static int read_snp(FILE *fp, snp_t *snp, int *n_skipped)
+{
+	char line[4096], ref[64], alt[64];
+	while (fgets(line, sizeof(line), fp)) {
+		if (line[0] == '#' || line[0] == '\n' || strncmp(line, "track", 5) == 0 || strncmp(line, "browser", 7) == 0)
+			continue;
+		if (sscanf(line, "%255s %d %d %255s %63s %63s", snp->chr, &snp->start, &snp->end, snp->rsid, ref, alt) == 6
+		    && ref[1] == '\0' && alt[1] == '\0') {
+			snp->ref = ref[0], snp->alt = alt[0];
+			return 1;
+		}
+		++*n_skipped;
+	}
+	return 0;
+}
 
 // Load entire FASTA file into memory
 fasta_db_t *load_fasta(const char *fn)
@@ -189,6 +209,37 @@ void count_candidate_kmers(fasta_db_t *db, int k, kmer_t *h)
 	}
 }
 
+static inline char comp_base(char c)
+{
+	switch (c) {
+	case 'A': return 'T';
+	case 'C': return 'G';
+	case 'G': return 'C';
+	case 'T': return 'A';
+	default:  return 'N';
+	}
+}
+
+enum { NORM_OK, NORM_SWAPPED, NORM_FLIPPED, NORM_FLIPPED_SWAPPED, NORM_FAIL, N_NORM };
+
+// Bring a SNP's alleles to the forward strand of the reference, with REF equal
+// to the reference base. SNP panels often give alleles on the minus strand
+// and/or in minor/major order instead of REF/ALT.
+static int normalize_alleles(const fasta_seq_t *seq, snp_t *snp)
+{
+	char g, r, a;
+	if (snp->start < 0 || snp->start >= seq->len) return NORM_FAIL;
+	g = toupper((unsigned char)seq->seq[snp->start]);
+	r = toupper((unsigned char)snp->ref);
+	a = toupper((unsigned char)snp->alt);
+	if (comp_base(r) == 'N' || comp_base(a) == 'N' || comp_base(g) == 'N' || r == a) return NORM_FAIL;
+	if (r == g) { snp->ref = r, snp->alt = a; return NORM_OK; }
+	if (a == g) { snp->ref = a, snp->alt = r; return NORM_SWAPPED; }
+	if (comp_base(r) == g) { snp->ref = g, snp->alt = comp_base(a); return NORM_FLIPPED; }
+	if (comp_base(a) == g) { snp->ref = g, snp->alt = comp_base(r); return NORM_FLIPPED_SWAPPED; }
+	return NORM_FAIL;
+}
+
 // Extract k-mer around SNP position
 int extract_snp_kmer(fasta_seq_t *seq, int pos, char alt, int k, char *ref_kmer, char *alt_kmer)
 {
@@ -225,7 +276,8 @@ int main(int argc, char *argv[])
 	kmer_t *h;
 	snp_t snp;
 	char ref_kmer[128], alt_kmer[128];
-	int n_total = 0, n_unique = 0, n_candidate = 0;
+	int n_total = 0, n_unique = 0, n_candidate = 0, n_norm[N_NORM] = {0}, n_fail_reported = 0;
+	int n_bad = 0, n_bad_pass1 = 0;
 	ketopt_t o = KETOPT_INIT;
 	
 	while ((c = ketopt(&o, argc, argv, 1, "k:b:f:o:", 0)) >= 0) {
@@ -268,10 +320,11 @@ int main(int argc, char *argv[])
 	}
 	
 	h = kmer_init();
-	while (fscanf(bed_fp, "%254s%d%d%254s %c %c", snp.chr, &snp.start, &snp.end, snp.rsid, &snp.ref, &snp.alt) == 6) {
+	while (read_snp(bed_fp, &snp, &n_bad_pass1)) {
 		fasta_seq_t *seq = find_seq(db, snp.chr);
 		
 		if (!seq) continue;
+		if (normalize_alleles(seq, &snp) == NORM_FAIL) continue;
 		
 		if (extract_snp_kmer(seq, snp.start, snp.alt, k, ref_kmer, alt_kmer)) {
 			uint64_t ref_enc = encode_kmer(ref_kmer, k);
@@ -324,12 +377,21 @@ int main(int argc, char *argv[])
 	}
 	
 	fprintf(stderr, "[M::%s] Processing SNPs...\n", __func__);
-	while (fscanf(bed_fp, "%254s%d%d%254s %c %c", snp.chr, &snp.start, &snp.end, snp.rsid, &snp.ref, &snp.alt) == 6) {
+	while (read_snp(bed_fp, &snp, &n_bad)) {
 		fasta_seq_t *seq = find_seq(db, snp.chr);
 		++n_total;
 		
 		if (!seq) {
 			fprintf(stderr, "Warning: chromosome %s not found\n", snp.chr);
+			continue;
+		}
+		++n_norm[normalize_alleles(seq, &snp)];
+		if (n_norm[NORM_FAIL] > n_fail_reported) {
+			if (n_fail_reported < 10)
+				fprintf(stderr, "Warning: skipping %s (%s:%d): alleles %c/%c do not match reference base %c\n",
+				        snp.rsid, snp.chr, snp.start, snp.ref, snp.alt,
+				        snp.start >= 0 && snp.start < seq->len ? seq->seq[snp.start] : '?');
+			n_fail_reported = n_norm[NORM_FAIL];
 			continue;
 		}
 		
@@ -356,6 +418,12 @@ int main(int argc, char *argv[])
 		}
 	}
 	
+	fprintf(stderr, "[M::%s] Alleles vs reference: %d as given, %d REF/ALT swapped, %d minus strand, "
+	        "%d minus strand and swapped, %d skipped (no match / not a SNP)\n", __func__,
+	        n_norm[NORM_OK], n_norm[NORM_SWAPPED], n_norm[NORM_FLIPPED],
+	        n_norm[NORM_FLIPPED_SWAPPED], n_norm[NORM_FAIL]);
+	if (n_bad)
+		fprintf(stderr, "[M::%s] Warning: skipped %d BED lines that are not single-base SNPs (indels, multi-allelic, malformed)\n", __func__, n_bad);
 	fprintf(stderr, "[M::%s] Total SNPs: %d, Unique k-mer pairs: %d\n", __func__, n_total, n_unique);
 	
 	fclose(bed_fp);

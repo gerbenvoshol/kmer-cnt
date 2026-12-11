@@ -3,6 +3,7 @@
 #include <string.h>
 #include <math.h>
 #include "ketopt.h"
+#include "tree.h"
 
 #define MAX_SAMPLES 1000
 #define MAX_SNPS 100000
@@ -159,96 +160,41 @@ void calculate_correlation_matrix(sample_t *samples, int n_samples, double **cor
 	}
 }
 
-// Simple UPGMA clustering for tree building
-typedef struct {
-	int left, right;  // -1 means leaf (sample), >=0 means internal node
-	double distance;
-	int sample_id;    // for leaves
-} tree_node_t;
-
-// Find minimum distance in matrix (excluding diagonal)
-void find_min_distance(double **dist, int *active, int n, int *min_i, int *min_j, double *min_dist)
+// Write the UPGMA tree of the samples (distance = 1 - r) in Newick format.
+// Returns 0 on success.
+int write_tree(const char *fn, sample_t *samples, int n_samples, double **corr_matrix)
 {
-	int i, j;
-	*min_dist = 1e10;
-	*min_i = -1;
-	*min_j = -1;
-	
-	for (i = 0; i < n; ++i) {
-		if (!active[i]) continue;
-		for (j = i + 1; j < n; ++j) {
-			if (!active[j]) continue;
-			if (dist[i][j] < *min_dist) {
-				*min_dist = dist[i][j];
-				*min_i = i;
-				*min_j = j;
-			}
-		}
-	}
-}
+	FILE *fp;
+	tree_t *t;
+	char **names = (char**)malloc(n_samples * sizeof(char*));
+	double **dist = (double**)malloc(n_samples * sizeof(double*));
+	int i, j, ret = 0;
 
-// Build simple tree using UPGMA-like algorithm
-void build_tree(sample_t *samples, int n_samples, double **corr_matrix, FILE *tree_fp)
-{
-	int i, j, k;
-	double **dist;
-	int *active;
-	
-	// Convert correlation to distance (1 - r)
-	dist = (double**)malloc(n_samples * sizeof(double*));
-	if (!dist) return;
 	for (i = 0; i < n_samples; ++i) {
+		names[i] = samples[i].name;
 		dist[i] = (double*)malloc(n_samples * sizeof(double));
-		if (!dist[i]) {
-			for (j = 0; j < i; ++j) free(dist[j]);
-			free(dist);
-			return;
-		}
-		for (j = 0; j < n_samples; ++j) {
-			dist[i][j] = 1.0 - corr_matrix[i][j];
+		for (j = 0; j < n_samples; ++j)
+			dist[i][j] = i == j ? 0.0 : 1.0 - corr_matrix[i][j];
+	}
+	t = tree_upgma(n_samples, names, dist);
+
+	fp = fopen(fn, "w");
+	if (!fp) {
+		fprintf(stderr, "Error: cannot create tree file %s: ", fn);
+		perror(0);
+		ret = 1;
+	} else {
+		tree_write_newick(fp, t);
+		if (fclose(fp) != 0) {
+			fprintf(stderr, "Error: failed to write tree file %s\n", fn);
+			ret = 1;
 		}
 	}
-	
-	active = (int*)malloc(n_samples * sizeof(int));
-	if (!active) {
-		for (i = 0; i < n_samples; ++i) free(dist[i]);
-		free(dist);
-		return;
-	}
-	for (i = 0; i < n_samples; ++i) active[i] = 1;
-	
-	fprintf(tree_fp, "# Simple dendrogram (UPGMA-like clustering)\n");
-	fprintf(tree_fp, "# Format: (Sample1:distance, Sample2:distance)\n");
-	
-	int n_active = n_samples;
-	while (n_active > 1) {
-		int min_i, min_j;
-		double min_dist;
-		
-		find_min_distance(dist, active, n_samples, &min_i, &min_j, &min_dist);
-		
-		if (min_i == -1 || min_j == -1) break;
-		
-		fprintf(tree_fp, "Cluster: %s (%.4f) <-> %s (%.4f)\n",
-		        samples[min_i].name, min_dist/2,
-		        samples[min_j].name, min_dist/2);
-		
-		// Update distances (average linkage)
-		for (k = 0; k < n_samples; ++k) {
-			if (k == min_i || k == min_j || !active[k]) continue;
-			dist[min_i][k] = (dist[min_i][k] + dist[min_j][k]) / 2.0;
-			dist[k][min_i] = dist[min_i][k];
-		}
-		
-		// Deactivate min_j
-		active[min_j] = 0;
-		n_active--;
-	}
-	
-	// Free memory
+	tree_destroy(t);
 	for (i = 0; i < n_samples; ++i) free(dist[i]);
 	free(dist);
-	free(active);
+	free(names);
+	return ret;
 }
 
 int main(int argc, char *argv[])
@@ -264,7 +210,7 @@ int main(int argc, char *argv[])
 	snp_info_t *snps;
 	int n_samples, n_snps = 0;
 	double **corr_matrix;
-	FILE *out_fp, *tree_fp = NULL;
+	FILE *out_fp;
 	ketopt_t o = KETOPT_INIT;
 	
 	while ((c = ketopt(&o, argc, argv, 1, "o:tm:d:M:", 0)) >= 0) {
@@ -307,7 +253,7 @@ int main(int argc, char *argv[])
 		fprintf(stderr, "Usage: correlation-matrix -o <output.corr> [-t] [-M MODE] [-m INT] [-d INT] <sample1.vaf> <sample2.vaf> [sample3.vaf ...]\n");
 		fprintf(stderr, "Options:\n");
 		fprintf(stderr, "  -o FILE    output correlation matrix file\n");
-		fprintf(stderr, "  -t         build tree/dendrogram (outputs to <output.tree>)\n");
+		fprintf(stderr, "  -t         also write a UPGMA tree in Newick format to <output>.tree\n");
 		fprintf(stderr, "  -M MODE    preset mode: 'matched' (same individual, depth≥5, SNPs≥10),\n");
 		fprintf(stderr, "                          'unmatched' (related/unrelated, depth≥1, SNPs≥20),\n");
 		fprintf(stderr, "                          'strict' (high confidence, depth≥10, SNPs≥30)\n");
@@ -356,7 +302,8 @@ int main(int argc, char *argv[])
 	fprintf(stderr, "[M::%s] Writing correlation matrix...\n", __func__);
 	out_fp = fopen(out_fn, "w");
 	if (!out_fp) {
-		fprintf(stderr, "Error: failed to open output file\n");
+		fprintf(stderr, "Error: cannot create output file %s: ", out_fn);
+		perror(0);
 		return 1;
 	}
 	
@@ -379,21 +326,20 @@ int main(int argc, char *argv[])
 	fclose(out_fp);
 	fprintf(stderr, "[M::%s] Correlation matrix written to %s\n", __func__, out_fn);
 	
-	// Build tree if requested
+	// Build tree if requested: <output>.tree, replacing a trailing ".corr"
 	if (build_tree_flag) {
-		char tree_fn[512];
-		snprintf(tree_fn, sizeof(tree_fn), "%s", out_fn);
-		char *ext = strstr(tree_fn, ".corr");
-		if (ext) strcpy(ext, ".tree");
-		else strcat(tree_fn, ".tree");
-		
-		fprintf(stderr, "[M::%s] Building dendrogram...\n", __func__);
-		tree_fp = fopen(tree_fn, "w");
-		if (tree_fp) {
-			build_tree(samples, n_samples, corr_matrix, tree_fp);
-			fclose(tree_fp);
-			fprintf(stderr, "[M::%s] Dendrogram written to %s\n", __func__, tree_fn);
+		size_t l = strlen(out_fn);
+		char *tree_fn = (char*)malloc(l + 6);
+		strcpy(tree_fn, out_fn);
+		if (l > 5 && strcmp(tree_fn + l - 5, ".corr") == 0) tree_fn[l - 5] = '\0';
+		strcat(tree_fn, ".tree");
+		fprintf(stderr, "[M::%s] Building UPGMA tree...\n", __func__);
+		if (write_tree(tree_fn, samples, n_samples, corr_matrix) != 0) {
+			free(tree_fn);
+			return 1;
 		}
+		fprintf(stderr, "[M::%s] Tree (Newick format) written to %s; draw it with tree-draw\n", __func__, tree_fn);
+		free(tree_fn);
 	}
 	
 	// Free memory

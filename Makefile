@@ -5,7 +5,7 @@ MATHLIBS=-lm
 HTSLIB=htslib/libhts.a
 HTSINC=-Ihtslib
 HTSLIBS=$(HTSLIB) -lz -lm -lpthread
-PROG=kc-c1 kc-c2 kc-c3 kc-c4 kc-cpp1 kc-cpp2 yak-count snp-pattern-gen vaf-counter ed-vaf-counter correlation-matrix match-classifier bam-vaf-counter vcf-vaf-counter
+PROG=kc-c1 kc-c2 kc-c3 kc-c4 kc-cpp1 kc-cpp2 yak-count snp-pattern-gen vaf-counter ed-vaf-counter correlation-matrix match-classifier tree-draw bam-vaf-counter vcf-vaf-counter
 
 ifneq ($(asan),)
 	CFLAGS+=-fsanitize=address
@@ -31,25 +31,22 @@ kc-c4:kc-c4.c khashl.h ketopt.h kseq.h kthread.h
 yak-count:yak-count.c khashl.h ketopt.h kseq.h kthread.h
 	$(CC) $(CFLAGS) -o $@ yak-count.c kthread.c $(LIBS) -lpthread
 
-kc-cpp1:kc-cpp1.cpp ketopt.h
-	$(CXX) $(CXXFLAGS) -o $@ $< $(LIBS)
-
-kc-cpp2:kc-cpp2.cpp ketopt.h robin_hood.h
-	$(CXX) $(CXXFLAGS) -o $@ $< $(LIBS)
-
 snp-pattern-gen:snp-pattern-gen.c khashl.h ketopt.h kseq.h
 	$(CC) $(CFLAGS) -o $@ $< $(LIBS)
 
-vaf-counter:vaf-counter.c khashl.h ketopt.h kseq.h kthread.h
-	$(CC) $(CFLAGS) -mssse3 -msse4.1 -o $@ vaf-counter.c kthread.c $(LIBS) -lpthread
+vaf-counter:vaf-counter.c khashl.h ketopt.h kseq.h kthread.h $(HTSLIB)
+	$(CC) $(CFLAGS) $(HTSINC) -o $@ vaf-counter.c kthread.c $(HTSLIBS) -lcurl -lcrypto -ldeflate
 
 ed-vaf-counter:ed-vaf-counter.c edlib.cpp edlib.h ketopt.h kseq.h
 	$(CXX) $(CXXFLAGS) -o $@ ed-vaf-counter.c edlib.cpp $(LIBS) -lstdc++
 
-correlation-matrix:correlation-matrix.c ketopt.h
+correlation-matrix:correlation-matrix.c ketopt.h tree.h
 	$(CC) $(CFLAGS) -o $@ $< $(MATHLIBS)
 
 match-classifier:match-classifier.c ketopt.h
+	$(CC) $(CFLAGS) -o $@ $< $(MATHLIBS)
+
+tree-draw:tree-draw.c ketopt.h tree.h
 	$(CC) $(CFLAGS) -o $@ $< $(MATHLIBS)
 
 $(HTSLIB):

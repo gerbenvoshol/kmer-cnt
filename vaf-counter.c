@@ -2,30 +2,26 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
-#include <zlib.h>
 #include <time.h>
 #include <sys/time.h>
 #include "ketopt.h"
 #include "kthread.h"
 
+#include "htslib/htslib/bgzf.h"
+
 #include "kseq.h"
-KSEQ_INIT(gzFile, gzread)
+static inline int bgzf_read_int(BGZF *fp, void *buf, int len) { return (int)bgzf_read(fp, buf, len); }
+KSEQ_INIT(BGZF*, bgzf_read_int)
 
 #include "khashl.h"
 
-// SIMD headers
-#ifdef __x86_64__
-#include <immintrin.h>
-#endif
-
 /*
- * Performance optimizations applied:
- * 1. Buffer growth factor increased to 1.5 (from 1.2) to reduce realloc frequency
- * 2. Pre-allocate exact buffer size in pipeline step 2 to avoid reallocation
- * 3. Use __ATOMIC_RELAXED for counter updates (reduces memory ordering overhead)
- * 4. SIMD optimizations for k-mer extraction using SSSE3/SSE4.1
- * 5. Software prefetching to reduce cache misses
- * 6. Verbose performance reporting option
+ * vaf-counter: count SNP ref/alt k-mers in FASTA/FASTQ reads.
+ *
+ * Reads are read in blocks by one thread (BGZF input is decompressed in
+ * parallel) while the previous block is processed by all threads: each takes
+ * a slice of reads, extracts canonical k-mers and looks them up. A small
+ * cache-resident bit filter rejects nearly all k-mers before the hash lookup.
  */
 
 // Performance statistics structure
@@ -66,7 +62,6 @@ static inline khint_t kmer_hash(uint64_t key) {
 // This stores the hash value in each bucket to avoid recomputing during probing
 KHASHL_CMAP_INIT(, kmer_cnt_t, kmer_cnt, uint64_t, uint32_t, kmer_hash, kh_eq_generic)
 
-#define KMER_BUF_GROWTH_FACTOR 1.5  // Increased from 1.2 for fewer reallocations
 #define KMER_REF_FLAG 0  // Flag for reference k-mer in combined map
 #define KMER_ALT_FLAG 1  // Flag for alternative k-mer in combined map
 
@@ -106,12 +101,6 @@ typedef struct {
 	int n, m;
 	pattern_t *a;
 } pattern_db_t;
-
-// Buffer for storing k-mers
-typedef struct {
-	int n, m;
-	uint64_t *a;
-} kmer_buf_t;
 
 // Encode k-mer to 64-bit integer
 uint64_t encode_kmer(const char *seq, int k)
@@ -251,179 +240,28 @@ kmer_cnt_t *create_combined_kmer_map(pattern_db_t *db, int k)
 	return h;
 }
 
-// SIMD-optimized sequence encoding using PSHUFB-based lookup table
-// This is significantly faster than the comparison-based approach
-#ifdef __x86_64__
+// Prefilter: one bit per hash bucket, sized to stay in L2 cache. Almost all
+// k-mers from reads are not SNP k-mers; the filter rejects them without a
+// hash table probe.
+#define FILTER_BITS 21
 
-#ifdef __SSSE3__
-// Fast SIMD encoding using PSHUFB lookup table (SSSE3+)
-// This approach is much faster than comparisons + blendv
-static inline void encode_seq_simd_ssse3(const char *seq, int len, uint8_t *encoded) {
-	int i;
-	
-	// Create lookup table for PSHUFB
-	// Maps ASCII values to nucleotide codes (0-3) or 4 (invalid)
-	// We use the low 4 bits of each ASCII character as index
-	// A/a (0x41/0x61) -> low nibble 0x1 -> maps to 0
-	// C/c (0x43/0x63) -> low nibble 0x3 -> maps to 1  
-	// T/t (0x54/0x74) -> low nibble 0x4 -> maps to 3
-	// U/u (0x55/0x75) -> low nibble 0x5 -> maps to 3
-	// G/g (0x47/0x67) -> low nibble 0x7 -> maps to 2
-	const __m128i lut = _mm_setr_epi8(
-		4, 0, 4, 1,  3, 3, 4, 2,  // 0x0-0x7: invalid, A, invalid, C, T, U, invalid, G
-		4, 4, 4, 4,  4, 4, 4, 4   // 0x8-0xF: all invalid
-	);
-	const __m128i mask = _mm_set1_epi8(0x0F);
-	
-	for (i = 0; i + 16 <= len; i += 16) {
-		__m128i seq_vec = _mm_loadu_si128((__m128i*)(seq + i));
-		// Extract low nibble for lookup
-		__m128i nibble = _mm_and_si128(seq_vec, mask);
-		// Lookup encoding
-		__m128i result = _mm_shuffle_epi8(lut, nibble);
-		_mm_storeu_si128((__m128i*)(encoded + i), result);
-	}
-	
-	// Handle remaining bytes
-	for (; i < len; ++i) {
-		encoded[i] = seq_nt4_table[(uint8_t)seq[i]];
-	}
-}
-#endif
-
-#ifdef __SSE4_1__
-// SSE4.1 version using blendv (fallback for non-SSSE3)
-static inline void encode_seq_simd_sse41(const char *seq, int len, uint8_t *encoded) {
-	int i;
-	__m128i lut_A = _mm_set1_epi8('A');
-	__m128i lut_C = _mm_set1_epi8('C');
-	__m128i lut_G = _mm_set1_epi8('G');
-	__m128i lut_T = _mm_set1_epi8('T');
-	__m128i lut_a = _mm_set1_epi8('a');
-	__m128i lut_c = _mm_set1_epi8('c');
-	__m128i lut_g = _mm_set1_epi8('g');
-	__m128i lut_t = _mm_set1_epi8('t');
-	
-	for (i = 0; i + 16 <= len; i += 16) {
-		__m128i seq_vec = _mm_loadu_si128((__m128i*)(seq + i));
-		__m128i result = _mm_set1_epi8(4); // Default to 4 (invalid)
-		
-		// Compare with each nucleotide
-		__m128i cmp_A = _mm_or_si128(_mm_cmpeq_epi8(seq_vec, lut_A), _mm_cmpeq_epi8(seq_vec, lut_a));
-		__m128i cmp_C = _mm_or_si128(_mm_cmpeq_epi8(seq_vec, lut_C), _mm_cmpeq_epi8(seq_vec, lut_c));
-		__m128i cmp_G = _mm_or_si128(_mm_cmpeq_epi8(seq_vec, lut_G), _mm_cmpeq_epi8(seq_vec, lut_g));
-		__m128i cmp_T = _mm_or_si128(_mm_cmpeq_epi8(seq_vec, lut_T), _mm_cmpeq_epi8(seq_vec, lut_t));
-		
-		// Set encoded values
-		result = _mm_blendv_epi8(result, _mm_set1_epi8(0), cmp_A);
-		result = _mm_blendv_epi8(result, _mm_set1_epi8(1), cmp_C);
-		result = _mm_blendv_epi8(result, _mm_set1_epi8(2), cmp_G);
-		result = _mm_blendv_epi8(result, _mm_set1_epi8(3), cmp_T);
-		
-		_mm_storeu_si128((__m128i*)(encoded + i), result);
-	}
-	
-	// Handle remaining bytes
-	for (; i < len; ++i) {
-		encoded[i] = seq_nt4_table[(uint8_t)seq[i]];
-	}
-}
-#endif
-
-// Dispatcher function that chooses best available SIMD implementation
-static inline void encode_seq_simd(const char *seq, int len, uint8_t *encoded) {
-#ifdef __SSSE3__
-	encode_seq_simd_ssse3(seq, len, encoded);
-#elif defined(__SSE4_1__)
-	encode_seq_simd_sse41(seq, len, encoded);
-#else
-	// Scalar fallback
-	for (int i = 0; i < len; ++i) {
-		encoded[i] = seq_nt4_table[(uint8_t)seq[i]];
-	}
-#endif
-}
-#endif
-
-// Extract k-mers from a sequence into a buffer
-static void extract_kmers_to_buf(kmer_buf_t *buf, int k, int len, const char *seq)
+static inline uint64_t filter_hash(uint64_t key)
 {
-	int i, l;
-	uint64_t x[2], mask = (1ULL << k*2) - 1, shift = (k - 1) * 2;
-	
-#ifdef __x86_64__
-	// Use SIMD for encoding sequence on x86_64
-	uint8_t *encoded = (uint8_t*)malloc(len);
-	if (encoded) {
-		encode_seq_simd(seq, len, encoded);
-	} else {
-		// Memory allocation failed, log warning and fall back to scalar
-		if (g_perf_stats.verbose) {
-			fprintf(stderr, "[W::%s] Failed to allocate encoding buffer (%d bytes), using scalar fallback\n", 
-			        __func__, len);
-		}
+	key ^= key >> 31;
+	key *= 0x9e3779b97f4a7c15ULL;
+	return key >> (64 - FILTER_BITS);
+}
+
+static uint64_t *build_filter(const kmer_cnt_t *h)
+{
+	uint64_t *f = (uint64_t*)calloc(1 << (FILTER_BITS - 6), sizeof(uint64_t));
+	khint_t itr;
+	for (itr = 0; itr < kh_end(h); ++itr) {
+		if (!kh_exist(h, itr)) continue;
+		uint64_t b = filter_hash(kh_key(h, itr));
+		f[b >> 6] |= 1ULL << (b & 63);
 	}
-	if (encoded) {
-		
-		for (i = l = 0, x[0] = x[1] = 0; i < len; ++i) {
-			int c = encoded[i];
-			if (c < 4) {
-				x[0] = (x[0] << 2 | c) & mask;
-				x[1] = x[1] >> 2 | (uint64_t)(3 - c) << shift;
-				if (++l >= k) {
-					uint64_t y = x[0] < x[1] ? x[0] : x[1];
-					// Ensure buffer has space; use branch hint since reallocation is rare
-					if (__builtin_expect(buf->n == buf->m, 0)) {
-						int new_m = buf->m < 8 ? 8 : buf->m + (buf->m >> 1);
-						uint64_t *new_a = (uint64_t*)realloc(buf->a, new_m * sizeof(uint64_t));
-						if (!new_a) {
-							// Realloc failed; keep existing buffer but stop adding k-mers
-							free(encoded);
-							return;
-						}
-						buf->a = new_a;
-						buf->m = new_m;
-					}
-					buf->a[buf->n++] = y;
-					g_perf_stats.total_kmers_extracted++;
-				}
-			} else {
-				l = 0;
-				x[0] = x[1] = 0;
-			}
-		}
-		free(encoded);
-		return;
-	}
-#endif
-	
-	// Fallback to scalar implementation
-	for (i = l = 0, x[0] = x[1] = 0; i < len; ++i) {
-		int c = seq_nt4_table[(uint8_t)seq[i]];
-		if (c < 4) {
-			x[0] = (x[0] << 2 | c) & mask;
-			x[1] = x[1] >> 2 | (uint64_t)(3 - c) << shift;
-			if (++l >= k) {
-				uint64_t y = x[0] < x[1] ? x[0] : x[1];
-				// Ensure buffer has space; use branch hint since reallocation is rare
-				if (__builtin_expect(buf->n == buf->m, 0)) {
-					int new_m = buf->m < 8 ? 8 : buf->m + (buf->m >> 1);
-					uint64_t *new_a = (uint64_t*)realloc(buf->a, new_m * sizeof(uint64_t));
-					if (!new_a) {
-						// Realloc failed; keep existing buffer but stop adding k-mers
-						return;
-					}
-					buf->a = new_a;
-					buf->m = new_m;
-				}
-				buf->a[buf->n++] = y;
-				g_perf_stats.total_kmers_extracted++;
-			}
-		} else {
-			l = 0;
-			x[0] = x[1] = 0;
-		}
-	}
+	return f;
 }
 
 // Global data for pipeline threading
@@ -431,154 +269,184 @@ typedef struct {
 	int k, block_len, n_thread;
 	kseq_t *ks;
 	kmer_cnt_t *kmer_map;  // Combined map for both ref and alt k-mers
+	const uint64_t *filter;
 	pattern_db_t *db;
 	uint64_t total_bases;  // Track total bases for performance stats
 	uint64_t total_seqs;   // Track total sequences for performance stats
+	uint64_t total_kmers;
+	int read_err;          // last kseq_read() return value if < -1
 } pipeline_t;
 
-// Data for each pipeline step
+// One block of reads, stored back to back in a single buffer
 typedef struct {
 	pipeline_t *p;
-	int n, m, sum_len, nk;
-	int *len;
-	char **seq;
-	kmer_buf_t buf;
-} step_t;
+	int n, m;          // number of reads
+	int64_t *off;      // read i is seq[off[i] .. off[i+1])
+	char *seq;
+	int64_t l_seq, m_seq;
+	int n_slice;
+} block_t;
 
-// Worker function for parallel k-mer lookup with prefetching
-static void worker_lookup(void *data, long i, int tid)
+// Extract canonical k-mers from a range of reads and count the SNP k-mers
+static void worker_slice(void *data, long si, int tid)
 {
-	step_t *s = (step_t*)data;
-	uint64_t kmer = s->buf.a[i];
-	khint_t itr;
-	
-	// Prefetch next k-mers to improve cache utilization
-	// This helps reduce cache misses in the tight loop
-	if (i + 4 < s->buf.n) {
-		__builtin_prefetch(&s->buf.a[i + 4], 0, 1);
-	}
-	
-	// Check combined k-mer map (single lookup instead of two)
-	itr = kmer_cnt_get(s->p->kmer_map, kmer);
-	if (itr != kh_end(s->p->kmer_map)) {
-		uint32_t val = kh_val(s->p->kmer_map, itr);
-		int idx = val >> 1;        // Extract pattern index
-		int is_alt = val & 1;      // Extract ref/alt flag
-		
-		// Prefetch the pattern data we're about to update
-		__builtin_prefetch(&s->p->db->a[idx], 1, 1);
-		
-		// Use relaxed atomic operations for better performance
-		// Memory ordering doesn't matter here since we only care about final counts
-		if (is_alt) {
-			__atomic_fetch_add(&s->p->db->a[idx].alt_count, 1, __ATOMIC_RELAXED);
-		} else {
-			__atomic_fetch_add(&s->p->db->a[idx].ref_count, 1, __ATOMIC_RELAXED);
+	block_t *b = (block_t*)data;
+	pipeline_t *p = b->p;
+	const int k = p->k;
+	const uint64_t mask = k < 32 ? (1ULL << 2*k) - 1 : ~0ULL, shift = (uint64_t)(k - 1) * 2;
+	const uint64_t *filter = p->filter;
+	kmer_cnt_t *h = p->kmer_map;
+	pattern_t *pats = p->db->a;
+	int r0 = (int)((int64_t)b->n * si / b->n_slice), r1 = (int)((int64_t)b->n * (si + 1) / b->n_slice);
+	uint64_t n_kmers = 0;
+	int r;
+
+	for (r = r0; r < r1; ++r) {
+		const char *seq = b->seq + b->off[r];
+		int64_t i, len = b->off[r + 1] - b->off[r];
+		uint64_t x0 = 0, x1 = 0;
+		int l = 0;
+		for (i = 0; i < len; ++i) {
+			int c = seq_nt4_table[(uint8_t)seq[i]];
+			if (__builtin_expect(c < 4, 1)) {
+				x0 = (x0 << 2 | c) & mask;
+				x1 = x1 >> 2 | (uint64_t)(3 - c) << shift;
+				if (++l >= k) {
+					uint64_t y = x0 < x1 ? x0 : x1, fb = filter_hash(y);
+					++n_kmers;
+					if (__builtin_expect(!(filter[fb >> 6] >> (fb & 63) & 1), 1)) continue;
+					khint_t itr = kmer_cnt_get(h, y);
+					if (itr != kh_end(h)) {
+						uint32_t val = kh_val(h, itr);
+						uint32_t *cnt = (val & 1) ? &pats[val >> 1].alt_count : &pats[val >> 1].ref_count;
+						__atomic_fetch_add(cnt, 1, __ATOMIC_RELAXED);
+					}
+				}
+			} else {
+				l = 0, x0 = x1 = 0;
+			}
 		}
 	}
+	__atomic_fetch_add(&p->total_kmers, n_kmers, __ATOMIC_RELAXED);
 }
 
-// Pipeline worker function
+static void block_destroy(block_t *b)
+{
+	if (b) { free(b->off); free(b->seq); free(b); }
+}
+
+// Pipeline worker: step 0 reads a block (one thread), step 1 counts it (all threads)
 static void *worker_pipeline(void *data, int step, void *in)
 {
 	pipeline_t *p = (pipeline_t*)data;
-	
-	if (step == 0) { // Step 1: read sequences
-		int ret;
-		step_t *s;
-		s = (step_t*)calloc(1, sizeof(step_t));
-		s->p = p;
-		
-		while ((ret = kseq_read(p->ks)) >= 0) {
-			int l = p->ks->seq.l;
+
+	if (step == 0) {
+		block_t *b = (block_t*)calloc(1, sizeof(block_t));
+		b->p = p;
+		b->m = 1024;
+		b->off = (int64_t*)malloc((b->m + 1) * sizeof(int64_t));
+		b->m_seq = p->block_len + 4096;
+		b->seq = (char*)malloc(b->m_seq);
+		b->off[0] = 0;
+		int r;
+		while ((r = kseq_read(p->ks)) >= 0) {
+			int64_t l = p->ks->seq.l;
 			if (l < p->k) continue;
-			
-			if (s->n == s->m) {
-				s->m = s->m < 16 ? 16 : s->m + (s->m >> 1);
-				s->len = (int*)realloc(s->len, s->m * sizeof(int));
-				s->seq = (char**)realloc(s->seq, s->m * sizeof(char*));
+			if (b->n == b->m) {
+				b->m += b->m >> 1;
+				b->off = (int64_t*)realloc(b->off, (b->m + 1) * sizeof(int64_t));
 			}
-			s->seq[s->n] = (char*)malloc(l);
-			memcpy(s->seq[s->n], p->ks->seq.s, l);
-			s->len[s->n++] = l;
-			s->sum_len += l;
-			s->nk += l - p->k + 1;
+			if (b->l_seq + l > b->m_seq) {
+				b->m_seq = b->l_seq + l + (b->m_seq >> 1);
+				b->seq = (char*)realloc(b->seq, b->m_seq);
+			}
+			memcpy(b->seq + b->l_seq, p->ks->seq.s, l);
+			b->l_seq += l;
+			b->off[++b->n] = b->l_seq;
 			p->total_bases += l;
 			p->total_seqs++;
-			
-			if (s->sum_len >= p->block_len)
-				break;
+			if (b->l_seq >= p->block_len) break;
 		}
-		
-		if (s->sum_len == 0) {
-			free(s);
+		if (r < -1) p->read_err = r;
+		if (b->n == 0) {
+			block_destroy(b);
 			return 0;
 		}
-		return s;
-		
-	} else if (step == 1) { // Step 2: extract k-mers
-		step_t *s = (step_t*)in;
-		int i;
-		
-		// Pre-allocate exact size needed to avoid reallocation during extraction
-		s->buf.m = s->nk;
-		s->buf.a = (uint64_t*)malloc(s->buf.m * sizeof(uint64_t));
-		s->buf.n = 0;
-		
-		for (i = 0; i < s->n; ++i) {
-			extract_kmers_to_buf(&s->buf, p->k, s->len[i], s->seq[i]);
-			free(s->seq[i]);
-		}
-		free(s->seq);
-		free(s->len);
-		
-		return s;
-		
-	} else if (step == 2) { // Step 3: lookup k-mers
-		step_t *s = (step_t*)in;
-		
-		kt_for(p->n_thread, worker_lookup, s, s->buf.n);
-		
-		free(s->buf.a);
-		free(s);
+		return b;
+	} else {
+		block_t *b = (block_t*)in;
+		b->n_slice = p->n_thread * 8;
+		if (b->n_slice > b->n) b->n_slice = b->n;
+		kt_for(p->n_thread, worker_slice, b, b->n_slice);
+		block_destroy(b);
 	}
-	
 	return 0;
 }
 
-// Count k-mers in FASTQ files with multi-threading
-void count_fastq_kmers(const char *fn, int k, int n_thread, int block_size, 
-                       kmer_cnt_t *kmer_map, pattern_db_t *db)
+// Count k-mers in a FASTA/FASTQ file (plain, gzip or BGZF; "-" for stdin).
+// Returns 0 on success.
+int count_fastq_kmers(const char *fn, int k, int n_thread, int block_size,
+                      kmer_cnt_t *kmer_map, const uint64_t *filter, pattern_db_t *db)
 {
 	pipeline_t pl;
-	gzFile fp;
+	BGZF *fp;
 	double t0 = get_time();
-	
-	if ((fp = gzopen(fn, "r")) == 0) return;
-	
+	int ret;
+
+	if ((fp = bgzf_open(fn, "r")) == 0) {
+		fprintf(stderr, "Error: failed to open %s\n", fn);
+		return 1;
+	}
+	// BGZF blocks (bgzip output) can be decompressed in parallel; plain gzip cannot
+	if (bgzf_compression(fp) == 2 && n_thread > 1)
+		bgzf_mt(fp, n_thread, 256);
+
+	memset(&pl, 0, sizeof(pl));
 	pl.ks = kseq_init(fp);
 	pl.k = k;
 	pl.n_thread = n_thread;
 	pl.block_len = block_size;
 	pl.kmer_map = kmer_map;
+	pl.filter = filter;
 	pl.db = db;
-	pl.total_bases = 0;
-	pl.total_seqs = 0;
-	
-	kt_pipeline(3, worker_pipeline, &pl, 3);
-	
-	g_perf_stats.total_bases_processed += pl.total_bases;
-	g_perf_stats.total_sequences_processed += pl.total_seqs;
-	
+
+	kt_pipeline(2, worker_pipeline, &pl, 2);
+
+	ret = pl.read_err < -1 || fp->errcode ? 1 : 0;
+	if (ret) fprintf(stderr, "Error: failed to read %s (truncated or corrupt?)\n", fn);
+
+	__atomic_fetch_add(&g_perf_stats.total_bases_processed, pl.total_bases, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&g_perf_stats.total_sequences_processed, pl.total_seqs, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&g_perf_stats.total_kmers_extracted, pl.total_kmers, __ATOMIC_RELAXED);
+
 	if (g_perf_stats.verbose) {
 		double elapsed = get_time() - t0;
 		fprintf(stderr, "[V::%s] Processed %s: %llu sequences, %llu bases in %.2f sec (%.2f Mbases/sec)\n",
-		        __func__, fn, (unsigned long long)pl.total_seqs, (unsigned long long)pl.total_bases, 
+		        __func__, fn, (unsigned long long)pl.total_seqs, (unsigned long long)pl.total_bases,
 		        elapsed, pl.total_bases / elapsed / 1e6);
 	}
-	
+
 	kseq_destroy(pl.ks);
-	gzclose(fp);
+	bgzf_close(fp);
+	return ret;
+}
+
+// Input files (e.g. R1/R2, several lanes) are read concurrently: with plain
+// gzip each file's reader is limited to one core for decompression.
+typedef struct {
+	char **fn;
+	int k, n_thread, block_size, n_err;
+	kmer_cnt_t *kmer_map;
+	const uint64_t *filter;
+	pattern_db_t *db;
+} files_t;
+
+static void worker_file(void *data, long i, int tid)
+{
+	files_t *f = (files_t*)data;
+	fprintf(stderr, "[M::%s] Processing %s...\n", __func__, f->fn[i]);
+	if (count_fastq_kmers(f->fn[i], f->k, f->n_thread, f->block_size, f->kmer_map, f->filter, f->db))
+		__atomic_fetch_add(&f->n_err, 1, __ATOMIC_RELAXED);
 }
 
 int main(int argc, char *argv[])
@@ -587,6 +455,8 @@ int main(int argc, char *argv[])
 	char *pattern_fn = 0, *out_fn = 0;
 	pattern_db_t *db;
 	kmer_cnt_t *kmer_map;
+	uint64_t *filter;
+	int n_err = 0;
 	FILE *out_fp;
 	uint64_t total_ref = 0, total_alt = 0;
 	double avg_depth;
@@ -604,6 +474,11 @@ int main(int argc, char *argv[])
 		else if (c == 'v') g_perf_stats.verbose = 1;
 	}
 	
+	if (n_thread < 1) n_thread = 1;
+	if (k < 1 || k > 32) {
+		fprintf(stderr, "Error: k must be between 1 and 32\n");
+		return 1;
+	}
 	if (!pattern_fn || !out_fn || argc - o.ind < 1) {
 		fprintf(stderr, "Usage: vaf-counter [options] -p <patterns.txt> -o <output.vaf> <reads.fq> [reads2.fq ...]\n");
 		fprintf(stderr, "Options:\n");
@@ -636,6 +511,7 @@ int main(int argc, char *argv[])
 		pattern_db_destroy(db);
 		return 1;
 	}
+	filter = build_filter(kmer_map);
 	g_perf_stats.time_kmer_map_create = get_time() - t_end;
 	if (g_perf_stats.verbose) {
 		fprintf(stderr, "[V::%s] Created k-mer map with %d entries in %.3f sec\n", 
@@ -644,9 +520,19 @@ int main(int argc, char *argv[])
 	
 	fprintf(stderr, "[M::%s] Counting k-mers in FASTQ files with %d threads...\n", __func__, n_thread);
 	t_end = get_time();
-	for (i = o.ind; i < argc; ++i) {
-		fprintf(stderr, "[M::%s] Processing %s...\n", __func__, argv[i]);
-		count_fastq_kmers(argv[i], k, n_thread, block_size, kmer_map, db);
+	{
+		files_t f;
+		int n_files = argc - o.ind;
+		int n_conc = n_files < n_thread ? n_files : n_thread;  // files read at the same time
+		f.fn = argv + o.ind, f.k = k, f.block_size = block_size, f.n_err = 0;
+		f.n_thread = n_thread / n_conc > 0 ? n_thread / n_conc : 1;
+		f.kmer_map = kmer_map, f.filter = filter, f.db = db;
+		kt_for(n_conc, worker_file, &f, n_files);
+		n_err = f.n_err;
+	}
+	if (n_err) {
+		fprintf(stderr, "Error: %d input file(s) could not be read completely; no output written\n", n_err);
+		return 1;
 	}
 	g_perf_stats.time_kmer_counting = get_time() - t_end;
 	
@@ -716,21 +602,12 @@ int main(int argc, char *argv[])
 		fprintf(stderr, "  Hash table load:       %.1f%%\n", 
 		        100.0 * kh_size(kmer_map) / kh_capacity(kmer_map));
 		
-		// Report SIMD capabilities
 		fprintf(stderr, "\nOptimizations:\n");
-#ifdef __SSSE3__
-		fprintf(stderr, "  SIMD:                  SSSE3 enabled (optimized PSHUFB)\n");
-#elif defined(__SSE4_1__)
-		fprintf(stderr, "  SIMD:                  SSE4.1 enabled (blendv)\n");
-#elif defined(__SSE2__)
-		fprintf(stderr, "  SIMD:                  SSE2 enabled (basic)\n");
-#else
-		fprintf(stderr, "  SIMD:                  Not available (scalar fallback)\n");
-#endif
 		fprintf(stderr, "  Threads:               %d workers\n", n_thread);
 		fprintf(stderr, "==============================\n");
 	}
 	
+	free(filter);
 	kmer_cnt_destroy(kmer_map);
 	pattern_db_destroy(db);
 	

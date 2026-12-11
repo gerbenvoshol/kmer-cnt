@@ -4,11 +4,12 @@ This document provides a step-by-step example of using the SNP k-mer analysis pi
 
 ## Overview
 
-The pipeline consists of four programs:
+The pipeline consists of five programs:
 1. `snp-pattern-gen` - Extracts unique k-mers from SNP positions
 2. `vaf-counter` - Counts k-mer occurrences in sequencing data
 3. `correlation-matrix` - Computes sample correlations
 4. `match-classifier` - Classifies matched samples with depth-dependent thresholds
+5. `tree-draw` - Draws the sample tree from the correlation matrix
 
 ## Step 1: Prepare Input Files
 
@@ -19,7 +20,7 @@ Create a BED file containing SNP positions. Format: `chr start end rsID ref alt`
 Example `snps.bed`:
 ```
 chr17	46549406	46549407	rs201103889	A	C
-chr1	152308305	152308306	rs2184953	T	C
+chr1	152308305	152308306	rs2184953	A	G
 chr19	4945904	4945905	rs2250981	C	T
 chr3	12816528	12816529	rs3732675	C	G
 chr19	41397314	41397315	rs10853751	C	T
@@ -53,7 +54,7 @@ The program will:
 Output example (`patterns.txt`):
 ```
 chr17	46549406	46549407	rs201103889	A	C	AAATTTGGGCCCAAATTTCCC	AAATTTGGGCCCAAATTTGCC
-chr1	152308305	152308306	rs2184953	T	C	GCTAGCTAGCTAGCTAGCTA	GCTAGCTAGCAAGCTAGCTA
+chr1	152308305	152308306	rs2184953	A	G	GCTAGCTAGCTAGCTAGCTA	GCTAGCTAGCAAGCTAGCTA
 ```
 
 ## Step 3: Count K-mers in Sequencing Data
@@ -87,13 +88,12 @@ Options:
 - `-v`: Verbose mode - report detailed performance statistics
 - FASTQ files can be gzipped or uncompressed
 
-**Performance Note:** vaf-counter uses multi-threading to parallelize k-mer counting, similar to kc-c4.c. The `-t` option controls the number of worker threads used for k-mer lookup operations.
+**Performance Note:** vaf-counter reads sequences in blocks while all `-t` threads extract and look up k-mers in the previous block. Input files such as R1 and R2 are read concurrently. Plain gzip decompression is single-threaded per file and is usually the limiting step; FASTQ compressed with `bgzip` is decompressed in parallel. Use `-` to read from stdin.
 
-**Optimizations:** The tool includes SIMD optimizations (SSSE3/SSE4.1) for faster sequence encoding using PSHUFB-based lookup tables, and software prefetching to reduce cache misses. Use the `-v` flag to see detailed performance metrics:
-- Timing breakdown for each pipeline stage
-- Throughput in Mbases/sec and million k-mers/sec  
-- Memory usage and hash table statistics
-- SIMD optimization level being used (SSSE3/SSE4.1/etc)
+Use the `-v` flag to see detailed performance metrics:
+- Timing breakdown for each stage
+- Throughput in Mbases/sec and million k-mers/sec
+- Hash table statistics
 
 ### Option B: From BAM files (aligned reads)
 
@@ -106,13 +106,13 @@ samtools index sample2.bam
 samtools index sample3.bam
 
 # Sample 1
-./bam-vaf-counter -k 21 -t 4 -p patterns.txt -o sample1.vaf sample1.bam
+./bam-vaf-counter -t 4 -p patterns.txt -o sample1.vaf sample1.bam
 
 # Sample 2
-./bam-vaf-counter -k 21 -t 4 -p patterns.txt -o sample2.vaf sample2.bam
+./bam-vaf-counter -t 4 -p patterns.txt -o sample2.vaf sample2.bam
 
 # Sample 3
-./bam-vaf-counter -k 21 -t 4 -p patterns.txt -o sample3.vaf sample3.bam
+./bam-vaf-counter -t 4 -p patterns.txt -o sample3.vaf sample3.bam
 ```
 
 Options:
@@ -121,9 +121,9 @@ Options:
 - `-o sample1.vaf`: Output VAF file
 - `-t 4`: Number of threads (default: 4)
 
-**Note:** This tool reads BAM/SAM/CRAM files using htslib and extracts k-mers from aligned reads. The output format is identical to vaf-counter.
+**Note:** This tool reads BAM/SAM/CRAM files using htslib and counts ref/alt bases directly at the SNP positions of aligned reads (no k-mer extraction). The output format is identical to vaf-counter.
 
-**Performance:** bam-vaf-counter is optimized to use indexed BAM access (requires .bai file) to fetch only reads from SNP regions instead of processing all reads. This provides significant speedup (potentially 100x-1000x faster) when working with large BAM files. Make sure your BAM files are indexed with `samtools index` before running bam-vaf-counter for best performance.
+**Performance:** bam-vaf-counter is optimized to use indexed BAM access (requires .bai file) to fetch only reads from SNP regions instead of processing all reads. SNP chunks are processed in parallel, one file handle per thread. Make sure your BAM files are indexed with `samtools index` before running bam-vaf-counter for best performance.
 
 ### Option C: From VCF files (variant calls)
 
@@ -157,7 +157,7 @@ All three methods produce the same VAF file format:
 # Average depth: 25.50
 CHR	POS	RSID	REF	ALT	REF_COUNT	ALT_COUNT	TOTAL_COUNT	VAF
 chr17	46549406	rs201103889	A	C	45	5	50	0.1000
-chr1	152308305	rs2184953	T	C	48	2	50	0.0400
+chr1	152308305	rs2184953	A	G	48	2	50	0.0400
 ```
 
 ## Step 4: Compute Sample Correlation Matrix
@@ -210,13 +210,32 @@ sample2	0.950000	1.000000	0.480000
 sample3	0.450000	0.480000	1.000000
 ```
 
-If `-t` flag is used, a tree file is also generated (`correlation.tree`):
+If `-t` flag is used, a UPGMA tree of the samples is also written in Newick format (`correlation.tree`):
 ```
-# Simple dendrogram (UPGMA-like clustering)
-# Format: (Sample1:distance, Sample2:distance)
-Cluster: sample1 (0.0250) <-> sample2 (0.0250)
-Cluster: sample1 (0.2750) <-> sample3 (0.2750)
+((sample1:0.025000,sample2:0.025000):0.207500,sample3:0.232500);
 ```
+Branch lengths are half the distance (1 - r), so two samples join at height h where r = 1 - 2h.
+
+Draw it with `tree-draw` (add `-o correlation.svg` for an image):
+```bash
+./tree-draw correlation.tree
+```
+```
+Sample tree from correlation.tree (3 samples)
+
+                                                       +------ sample1
+  +----------------------------------------------------|
+  |                                                    +------ sample2
+  |                                                    :
+  +----------------------------------------------------------- sample3
+  +--------------+--------------+-------------+--------^-----+
+  0.46         0.60           0.73          0.87           1.00
+  r = correlation at which samples join; ':' / '^' = match threshold r = 0.95
+
+Groups joining at r >= 0.95 (likely the same individual):
+  group 1 (r >= 0.9500): sample1 sample2
+```
+If `correlation.tree` does not exist, `tree-draw` uses `correlation.corr` instead.
 
 ## Interpretation
 
@@ -310,8 +329,7 @@ sample1	sample3	15.50	3.00	0.450000	0.4448	MATCHED
    - Pattern generation is I/O bound (genome loading)
    - K-mer counting uses multi-threading (use `-t` to specify threads, default: 4)
    - More threads significantly speed up k-mer counting on large FASTQ files
-   - vaf-counter includes SIMD optimizations (SSSE3/SSE4.1) for 2-3x faster sequence encoding
-   - Typical throughput: 30-50 Mbases/sec, 20-30 million k-mers/sec (depending on CPU)
+   - vaf-counter reads input files (e.g. R1/R2) concurrently; plain gzip decompression is the usual limit, `bgzip`-compressed FASTQ is decompressed in parallel
    - Use `-v` flag to monitor performance metrics in real-time
    - Correlation computation is very fast (< 1 second)
 
@@ -333,7 +351,6 @@ sample1	sample3	15.50	3.00	0.450000	0.4448	MATCHED
      K-mer throughput:      XX.XX million k-mers/sec
    
    Optimizations:
-     SIMD:                  SSSE3 enabled (optimized PSHUFB)
      Threads:               X workers
    ```
    This helps identify bottlenecks and verify optimal performance

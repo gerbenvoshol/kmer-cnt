@@ -1,10 +1,10 @@
 ## SNP K-mer Analysis Tools
 
-This repository includes seven C programs for SNP-based sample correlation analysis, inspired by [NGSCheckMate](https://github.com/parklab/NGSCheckMate):
+This repository includes eight C programs for SNP-based sample correlation analysis, inspired by [NGSCheckMate](https://github.com/parklab/NGSCheckMate):
 
 ### Overview
 
-The pipeline consists of seven programs:
+The pipeline consists of eight programs:
 
 1. **snp-pattern-gen** - Extracts unique k-mers from SNP positions
 2. **vaf-counter** - Counts k-mer occurrences in FASTQ files and calculates variant allele frequencies
@@ -13,6 +13,7 @@ The pipeline consists of seven programs:
 5. **vcf-vaf-counter** - Generates VAF files directly from VCF files (uses htslib)
 6. **correlation-matrix** - Computes Pearson correlation between samples
 7. **match-classifier** - Classifies matched samples using depth-dependent thresholds
+8. **tree-draw** - Draws the sample tree (text and SVG) from a correlation matrix or tree file
 
 ### Usage
 
@@ -29,10 +30,14 @@ The pipeline consists of seven programs:
 
 **Output:** Pattern file containing unique reference and alternative k-mers for each SNP
 
+**SNP panels:** `SNP/` contains the SNP panel for GRCh37/hg19 and GRCh38/hg38, with and without `chr` prefix. Their alleles are normalised to the forward-strand reference base of the respective build. SNPs that could not be matched to the reference were removed: indels, multi-allelic entries, and SNPs on alt contigs.
+
+**Allele normalisation:** SNP panels often give alleles on the minus strand or in an order other than REF/ALT. Each SNP's alleles are checked against the reference base at its position. Where needed, REF and ALT are swapped and/or complemented so that REF is the forward-strand reference base. SNPs whose alleles cannot be matched to the reference (including indels such as `-/A`) are skipped. The pattern file always has REF = reference base, which `bam-vaf-counter` and `vcf-vaf-counter` need to count the right alleles. Always generate the pattern file with this tool and the same reference build as your BAM/VCF files, instead of using a panel BED directly.
+
 **Example BED file:**
 ```
 chr17	46549406	46549407	rs201103889	A	C
-chr1	152308305	152308306	rs2184953	T	C
+chr1	152308305	152308306	rs2184953	A	G
 chr19	4945904	4945905	rs2250981	C	T
 ```
 
@@ -55,7 +60,7 @@ chr19	4945904	4945905	rs2250981	C	T
 
 **Output:** VAF file with variant allele frequencies and depth information
 
-**Performance:** vaf-counter uses multi-threaded k-mer counting similar to kc-c4.c, with a 3-stage pipeline (read sequences, extract k-mers, lookup k-mers) for optimal performance. The tool includes SIMD optimizations (SSSE3/SSE4.1) for faster sequence encoding and prefetching for reduced cache misses. Use the `-v` flag to see detailed performance metrics including throughput (Mbases/sec), k-mer extraction rate, and SIMD optimization level.
+**Performance:** One thread reads a block of sequences while all threads count the previous block: each takes a slice of reads, extracts canonical k-mers and looks them up, with a small cache-resident bit filter rejecting non-SNP k-mers before the hash lookup. Input files (e.g. R1 and R2) are read concurrently. Plain gzip decompression is single-threaded per file and usually the bottleneck; BGZF-compressed FASTQ (`bgzip`) is decompressed in parallel. Truncated or corrupt input is reported as an error and no output is written. Use `-v` for timing and throughput statistics.
 
 #### 2alt. Alternative: Count k-mers using approximate matching (ed-vaf-counter)
 
@@ -100,7 +105,7 @@ For aligned sequencing data (BAM/SAM/CRAM files):
 
 **Note:** This program uses htslib to read BAM files and directly counts ref/alt bases at SNP positions without k-mer extraction, making it significantly faster than the k-mer-based approach.
 
-**Performance Optimization:** bam-vaf-counter uses indexed BAM access (requires .bai index file) to fetch only reads overlapping SNP positions, dramatically improving performance compared to sequential processing of all reads. The program directly examines bases at SNP positions using CIGAR string parsing, eliminating the overhead of k-mer extraction. Regions are automatically merged to minimize redundant fetching. If no BAM index is available, the program falls back to sequential processing with a warning.
+**Performance Optimization:** With a BAM/CRAM index (`.bai`/`.csi`/`.crai`, create one with `samtools index`), bam-vaf-counter reads only the reads overlapping SNP positions. SNPs are split into chunks of nearby positions that are processed in parallel, each thread with its own file handle and a multi-region iterator that returns every read once. Each read's CIGAR is walked once for all SNPs it covers. Without an index the program streams the whole file with multithreaded decompression and prints a warning.
 
 #### 2c. Alternative: Generate VAF from VCF files
 
@@ -115,6 +120,11 @@ For variant call data (VCF/BCF files):
 - `-v` VCF or BCF file (can be compressed)
 - `-s` Sample index (0-based) for multi-sample VCF [default: 0]
 - `-d` Minimum depth filter [default: 1]
+- `-t` Number of decompression threads [default: 4]
+- `-b` BED of confidently called regions (e.g. a GIAB benchmark BED). Variant-only VCFs have no record where the sample is hom-ref; with `-b`, SNPs inside these regions without any overlapping VCF record are counted as hom-ref. Without it they are reported with depth 0 and ignored by correlation-matrix.
+- `-D` Depth assigned to those hom-ref SNPs [default: median depth of the counted SNPs]
+
+**Performance:** With a `.tbi`/`.csi` index (create one with `bcftools index -t`) only the regions around the SNP positions are read. Without one the whole file is streamed with multithreaded decompression.
 
 **Output:** VAF file with variant allele frequencies and depth information
 
@@ -136,18 +146,34 @@ For variant call data (VCF/BCF files):
 **Input:**
 - Multiple VAF files from step 2
 - `-M MODE` Preset modes: `matched` (depth≥5, SNPs≥10), `unmatched` (depth≥1, SNPs≥20), `strict` (depth≥10, SNPs≥30)
-- `-t` Optional flag to generate dendrogram/tree
+- `-t` Also write a UPGMA tree of the samples (distance = 1 - r) in Newick format to `<output>.tree` (`.corr` replaced by `.tree`); draw it with tree-draw
 - `-d INT` Minimum depth per SNP (default: 1)
 - `-m INT` Minimum SNPs with sufficient depth required (default: 20)
 
 **Output:** 
 - Correlation matrix file (depth-aware Pearson correlation)
-- Optional tree file (UPGMA clustering)
+- Optional tree file (UPGMA clustering, Newick format, also readable by e.g. R/ape, iTOL, FigTree)
 
 **Note:** The correlation calculation is depth-aware with different thresholds for different scenarios:
 - **Matched samples** (same individual, replicates): Use higher depth cutoff (≥5) for confident matches
 - **Unmatched samples** (related/unrelated): Use lower depth cutoff (≥1) but require more SNPs (≥20)
 - Manual `-m` and `-d` flags override preset modes
+
+#### 3b. Draw the sample tree
+
+```sh
+./correlation-matrix -t -o correlation.corr sample*.vaf   # writes correlation.tree
+./tree-draw correlation.tree                               # text drawing on stdout
+./tree-draw -o correlation.svg correlation.tree            # also an SVG image
+./tree-draw correlation.corr                               # cluster the matrix directly
+```
+
+**Input:** a Newick `.tree` file or a `.corr` correlation matrix. If the given `.tree` file does not exist, the `.corr` file with the same name is used.
+- `-o FILE` Also write the tree as an SVG image
+- `-w INT` Width of the text drawing (default: 60)
+- `-t FLOAT` Match threshold to mark in the drawing and to list groups at; 0 disables it (default: 0.95, as in match-classifier)
+
+**Output:** the dendrogram with a correlation axis (r at which samples join), and the groups of samples that join at r >= the threshold (likely the same individual).
 
 #### 4. Classify matched samples
 
