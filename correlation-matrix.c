@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <errno.h>
 #include "ketopt.h"
 #include "tree.h"
 
@@ -162,7 +163,7 @@ void calculate_correlation_matrix(sample_t *samples, int n_samples, double **cor
 
 // Write the UPGMA tree of the samples (distance = 1 - r) in Newick format.
 // Returns 0 on success.
-int write_tree(const char *fn, sample_t *samples, int n_samples, double **corr_matrix)
+int write_tree(const char *fn, sample_t *samples, int n_samples, double **corr_matrix, int overwrite)
 {
 	FILE *fp;
 	tree_t *t;
@@ -178,10 +179,14 @@ int write_tree(const char *fn, sample_t *samples, int n_samples, double **corr_m
 	}
 	t = tree_upgma(n_samples, names, dist);
 
-	fp = fopen(fn, "w");
+	fp = fopen(fn, overwrite ? "w" : "wx");  // "x": fail if the file exists
 	if (!fp) {
-		fprintf(stderr, "Error: cannot create tree file %s: ", fn);
-		perror(0);
+		if (!overwrite && errno == EEXIST)
+			fprintf(stderr, "Error: tree file %s already exists; use -f to overwrite it\n", fn);
+		else {
+			fprintf(stderr, "Error: cannot create tree file %s: ", fn);
+			perror(0);
+		}
 		ret = 1;
 	} else {
 		tree_write_newick(fp, t);
@@ -201,7 +206,8 @@ int main(int argc, char *argv[])
 {
 	int c, i, j;
 	char *out_fn = 0;
-	int build_tree_flag = 0;
+	int build_tree_flag = 0, overwrite = 0;
+	char *tree_fn = 0;
 	char *mode = NULL;
 	int min_snps = 20;   // Minimum SNPs required for correlation (like NGSCheckMate)
 	int min_depth = 1;   // Minimum depth per SNP (configurable for matched vs unmatched)
@@ -213,9 +219,10 @@ int main(int argc, char *argv[])
 	FILE *out_fp;
 	ketopt_t o = KETOPT_INIT;
 	
-	while ((c = ketopt(&o, argc, argv, 1, "o:tm:d:M:", 0)) >= 0) {
+	while ((c = ketopt(&o, argc, argv, 1, "o:tfm:d:M:", 0)) >= 0) {
 		if (c == 'o') out_fn = o.arg;
 		else if (c == 't') build_tree_flag = 1;
+		else if (c == 'f') overwrite = 1;
 		else if (c == 'm') { min_snps = atoi(o.arg); custom_min_snps = 1; }
 		else if (c == 'd') { min_depth = atoi(o.arg); custom_min_depth = 1; }
 		else if (c == 'M') mode = o.arg;
@@ -250,10 +257,11 @@ int main(int argc, char *argv[])
 	n_samples = argc - o.ind;
 	
 	if (!out_fn || n_samples < 2) {
-		fprintf(stderr, "Usage: correlation-matrix -o <output.corr> [-t] [-M MODE] [-m INT] [-d INT] <sample1.vaf> <sample2.vaf> [sample3.vaf ...]\n");
+		fprintf(stderr, "Usage: correlation-matrix -o <output.corr> [-f] [-t] [-M MODE] [-m INT] [-d INT] <sample1.vaf> <sample2.vaf> [sample3.vaf ...]\n");
 		fprintf(stderr, "Options:\n");
 		fprintf(stderr, "  -o FILE    output correlation matrix file\n");
 		fprintf(stderr, "  -t         also write a UPGMA tree in Newick format to <output>.tree\n");
+		fprintf(stderr, "  -f         overwrite the output (and tree) file if it already exists\n");
 		fprintf(stderr, "  -M MODE    preset mode: 'matched' (same individual, depth≥5, SNPs≥10),\n");
 		fprintf(stderr, "                          'unmatched' (related/unrelated, depth≥1, SNPs≥20),\n");
 		fprintf(stderr, "                          'strict' (high confidence, depth≥10, SNPs≥30)\n");
@@ -261,6 +269,32 @@ int main(int argc, char *argv[])
 		fprintf(stderr, "  -d INT     minimum depth per SNP [%d]\n", min_depth);
 		fprintf(stderr, "\nNote: -m and -d override preset mode values\n");
 		return 1;
+	}
+	
+	// Output files are created if they do not exist; existing ones are only
+	// replaced with -f. Check them all before any work, so nothing is written.
+	if (!overwrite) {
+		FILE *fp = fopen(out_fn, "r");
+		if (fp) {
+			fclose(fp);
+			fprintf(stderr, "Error: output file %s already exists; use -f to overwrite it\n", out_fn);
+			return 1;
+		}
+	}
+	// Tree file: <output>.tree, replacing a trailing ".corr"
+	if (build_tree_flag) {
+		size_t l = strlen(out_fn);
+		FILE *fp;
+		tree_fn = (char*)malloc(l + 6);
+		strcpy(tree_fn, out_fn);
+		if (l > 5 && strcmp(tree_fn + l - 5, ".corr") == 0) tree_fn[l - 5] = '\0';
+		strcat(tree_fn, ".tree");
+		if (!overwrite && (fp = fopen(tree_fn, "r")) != 0) {
+			fclose(fp);
+			fprintf(stderr, "Error: tree file %s already exists; use -f to overwrite it\n", tree_fn);
+			free(tree_fn);
+			return 1;
+		}
 	}
 	
 	fprintf(stderr, "[M::%s] Loading %d VAF files...\n", __func__, n_samples);
@@ -300,10 +334,14 @@ int main(int argc, char *argv[])
 	
 	// Write correlation matrix
 	fprintf(stderr, "[M::%s] Writing correlation matrix...\n", __func__);
-	out_fp = fopen(out_fn, "w");
+	out_fp = fopen(out_fn, overwrite ? "w" : "wx");  // "x": fail if the file exists
 	if (!out_fp) {
-		fprintf(stderr, "Error: cannot create output file %s: ", out_fn);
-		perror(0);
+		if (!overwrite && errno == EEXIST)
+			fprintf(stderr, "Error: output file %s already exists; use -f to overwrite it\n", out_fn);
+		else {
+			fprintf(stderr, "Error: cannot create output file %s: ", out_fn);
+			perror(0);
+		}
 		return 1;
 	}
 	
@@ -326,15 +364,10 @@ int main(int argc, char *argv[])
 	fclose(out_fp);
 	fprintf(stderr, "[M::%s] Correlation matrix written to %s\n", __func__, out_fn);
 	
-	// Build tree if requested: <output>.tree, replacing a trailing ".corr"
+	// Build tree if requested
 	if (build_tree_flag) {
-		size_t l = strlen(out_fn);
-		char *tree_fn = (char*)malloc(l + 6);
-		strcpy(tree_fn, out_fn);
-		if (l > 5 && strcmp(tree_fn + l - 5, ".corr") == 0) tree_fn[l - 5] = '\0';
-		strcat(tree_fn, ".tree");
 		fprintf(stderr, "[M::%s] Building UPGMA tree...\n", __func__);
-		if (write_tree(tree_fn, samples, n_samples, corr_matrix) != 0) {
+		if (write_tree(tree_fn, samples, n_samples, corr_matrix, overwrite) != 0) {
 			free(tree_fn);
 			return 1;
 		}

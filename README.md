@@ -143,10 +143,13 @@ For variant call data (VCF/BCF files):
 ./correlation-matrix -d 5 -m 15 -o correlation.corr sample1.vaf sample2.vaf
 ```
 
+Existing output files are never overwritten unless `-f` is given, so rerunning with the same `-o` needs `-f`.
+
 **Input:**
 - Multiple VAF files from step 2
 - `-M MODE` Preset modes: `matched` (depth≥5, SNPs≥10), `unmatched` (depth≥1, SNPs≥20), `strict` (depth≥10, SNPs≥30)
 - `-t` Also write a UPGMA tree of the samples (distance = 1 - r) in Newick format to `<output>.tree` (`.corr` replaced by `.tree`); draw it with tree-draw
+- `-f` Overwrite existing output files. Without `-f`, an existing output file (`.corr`, or `.tree` with `-t`) is an error and nothing is written; missing files are created.
 - `-d INT` Minimum depth per SNP (default: 1)
 - `-m INT` Minimum SNPs with sufficient depth required (default: 20)
 

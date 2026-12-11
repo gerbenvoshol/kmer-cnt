@@ -195,7 +195,8 @@ Options:
 - `-d INT`: Minimum depth per SNP (overrides mode preset)
 - `-m INT`: Minimum SNPs with sufficient depth (overrides mode preset)
 - `-o FILE`: Output correlation matrix file
-- `-t`: Generate dendrogram/tree file (optional)
+- `-t`: Also write the sample tree (Newick) to `<output>.tree`; it is created if missing
+- `-f`: Overwrite existing output files (without it, an existing `.corr` or `.tree` file is an error and nothing is written)
 
 **Important:** Different scenarios require **different depth cutoffs**:
 - **Matched samples**: Higher depth cutoff ensures confident matching (avoids false negatives)
